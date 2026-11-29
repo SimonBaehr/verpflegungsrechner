@@ -7,6 +7,8 @@
 <title>Verpflegungsrechner Trail</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Barlow+Condensed:wght@500;600;700&family=Inter:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500&display=swap">
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" integrity="sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY=" crossorigin="">
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo=" crossorigin=""></script>
 <style>
 /* Layout: Wegweiser-Optik. Links Eingaben in aufklappbaren Tafeln, rechts Ergebnis mit Höhenprofil, Plan, Packliste. */
 :root{
@@ -100,6 +102,16 @@ ul.plain li b{font-family:var(--f-mono);font-weight:500}
 .src p{margin:0 0 6px;break-inside:avoid}
 .badge{font:600 10px var(--f-body);text-transform:uppercase;letter-spacing:.05em;padding:1px 6px;border-radius:4px;background:var(--soft);color:var(--muted)}
 .badge.ok{color:var(--ok)} .badge.est{color:var(--warn)}
+#map{height:420px;border-radius:8px;border:1px solid var(--line);z-index:0}
+@media (max-width:700px){#map{height:320px}}
+.leaflet-popup-content{font:13px/1.45 var(--f-body);margin:10px 12px}
+.leaflet-popup-content b{font-weight:600}
+.mk-vp{background:none;border:0}
+.mk-vp span{display:block;font:700 11px/1 var(--f-body);color:#fff;background:#c4361f;border:2px solid #fff;border-radius:4px;padding:3px 5px;white-space:nowrap;box-shadow:0 1px 3px rgba(0,0,0,.35);transform:translate(-50%,-100%);position:absolute;left:0;top:-4px}
+.mk-se{background:none;border:0}
+.mk-se span{display:flex;align-items:center;justify-content:center;width:22px;height:22px;border-radius:50%;font:700 11px var(--f-body);color:#fff;border:2px solid #fff;box-shadow:0 1px 3px rgba(0,0,0,.35);transform:translate(-50%,-50%);position:absolute}
+.mk-km{background:none;border:0}
+.mk-km span{position:absolute;transform:translate(-50%,-50%);font:600 10px var(--f-mono);color:#1c2621;background:rgba(255,255,255,.85);border:1px solid #4f6357;border-radius:3px;padding:0 3px}
 @media (prefers-reduced-motion:reduce){*{transition:none!important}}
 </style>
 </head>
@@ -269,6 +281,11 @@ ul.plain li b{font-family:var(--f-mono);font-weight:500}
     <div class="note" style="display:flex;gap:6px;flex-wrap:wrap;margin-top:6px">
       <span class="chip gel"><i></i>Gel</span><span class="chip bar"><i></i>Riegel</span><span class="chip chew"><i></i>Jelly</span><span class="chip drink"><i></i>Getränk</span><span class="chip vp">VP</span>
     </div>
+  </div>
+  <div class="panel" id="mapPanel">
+    <h2>Karte <small id="mapSub"></small></h2>
+    <div id="map" role="region" aria-label="Karte der Tour mit Verpflegungspunkten"></div>
+    <p class="note" id="mapHint"></p>
   </div>
   <div id="msgs" style="display:flex;flex-direction:column;gap:8px"></div>
   <div class="panel">
@@ -705,13 +722,15 @@ function parseGPX(text) {
     return bd < 300 ? { name: w.getElementsByTagName("name")[0]?.textContent?.trim() || "VP", km: Math.round(dist[best] / 100) / 10 } : null;
   }).filter(Boolean);
   const t0 = time.find(isFinite), t1 = [...time].reverse().find(isFinite);
-  return { name, dist, alt, lat: ll[0][0], lon: ll[0][1], vps, durS: isFinite(t0) && isFinite(t1) ? (t1 - t0) / 1000 : null };
+  return { name, dist, alt, ll, lat: ll[0][0], lon: ll[0][1], vps, durS: isFinite(t0) && isFinite(t1) ? (t1 - t0) / 1000 : null };
 }
 function setCourse(c, vps) {
   // Höhenprofil auf max. ~4000 Punkte reduzieren
-  let { dist, alt } = c;
-  if (dist.length > 4000) { const k = Math.ceil(dist.length / 4000); dist = dist.filter((_, i) => i % k === 0); alt = alt.filter((_, i) => i % k === 0); }
+  let { dist, alt, ll } = c;
+  if (dist.length > 4000) { const k = Math.ceil(dist.length / 4000), keep = (_, i) => i % k === 0 || i === dist.length - 1; ll = ll && ll.filter(keep); alt = alt.filter(keep); dist = dist.filter(keep); }
   S.course = { name: c.name, dist, alt, src: c.src || "gpx" };
+  // Koordinaten für die Karte, auf 5 Nachkommastellen (~1 m) gekürzt, damit der Speicher klein bleibt
+  if (ll && ll.length === dist.length) S.course.ll = ll.map(p => [Math.round(p[0] * 1e5) / 1e5, Math.round(p[1] * 1e5) / 1e5]);
   if (vps) S.vps = vps;
   if (c.lat != null) { $("lat").value = c.lat.toFixed(4); $("lon").value = c.lon.toFixed(4); }
   render();
@@ -755,7 +774,7 @@ function komootToCourse(j) {
   const tot = dist[dist.length - 1], kd = +j.distance;
   if (kd > 0 && tot > 0 && kd / tot > 0.9 && kd / tot < 1.1) dist = dist.map(d => d * kd / tot);
   return {
-    name: j.name || "Komoot-Tour", dist, alt, lat: ll[0][0], lon: ll[0][1], vps: [], durS: null, src: "komoot",
+    name: j.name || "Komoot-Tour", dist, alt, ll, lat: ll[0][0], lon: ll[0][1], vps: [], durS: null, src: "komoot",
     kmt: { km: (kd || tot) / 1000, up: +j.elevation_up || 0, down: +j.elevation_down || 0, dur: +j.duration || 0, sport: j.sport || "", planned: j.type === "tour_planned" }
   };
 }
@@ -1024,7 +1043,7 @@ function render() {
   $("runTag").textContent = `${fmtT(R.totalS)} h · ${Math.round(R.hr)} bpm`;
   $("envTag").textContent = `${nf(+$("T").value, 0)} °C · ${E.SURF[$("surface").value].label}${$("snowLine").value ? " · Schnee ab " + $("snowLine").value + " m" : ""}`;
   $("fuelTag").textContent = `${S.products.filter(p => p.on).length} Produkte`;
-  renderKPIs(R, A); renderProfile(R); renderMsgs(R, A, tgt, racePlan); renderPlan(R); renderSplits(R); renderSections(R); renderPack(R); renderBal(R, A);
+  renderKPIs(R, A); renderProfile(R); renderMap(R); renderMsgs(R, A, tgt, racePlan); renderPlan(R); renderSplits(R); renderSections(R); renderPack(R); renderBal(R, A);
   save();
 }
 function zoneOf(h) {
@@ -1074,6 +1093,87 @@ function renderProfile(R) {
   svg.innerHTML = `${g}<path d="${area}" fill="var(--terrain)" opacity=".55"/><path d="${d}" fill="none" stroke="var(--terrain-line)" stroke-width="1.6"/>${snow}${marks}`;
   $("profSub").textContent = `${S.course.name} · ${nf(D, 1)} km · ↑ ${nf(R.st.up)} m · ↓ ${nf(R.st.down)} m`;
 }
+// ---------- Karte (Leaflet + OpenStreetMap) ----------
+let MAP = null, MAPLAYER = null, MAPKEY = "", HOVER = null;
+function posAt(km) {
+  const c = S.course, d = c.dist, ll = c.ll, m = km * 1000;
+  if (m <= d[0]) return ll[0];
+  if (m >= d[d.length - 1]) return ll[ll.length - 1];
+  let lo = 0, hi = d.length - 1;
+  while (hi - lo > 1) { const mid = (lo + hi) >> 1; if (d[mid] <= m) lo = mid; else hi = mid; }
+  const f = (m - d[lo]) / ((d[hi] - d[lo]) || 1);
+  return [ll[lo][0] + f * (ll[hi][0] - ll[lo][0]), ll[lo][1] + f * (ll[hi][1] - ll[lo][1])];
+}
+function initMap() {
+  MAP = L.map("map", { scrollWheelZoom: false, zoomSnap: 0.5 });
+  const osm = L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", { maxZoom: 19, attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>-Mitwirkende' });
+  const topo = L.tileLayer("https://{s}.tile.opentopomap.org/{z}/{x}/{y}.png", { maxZoom: 17, attribution: 'Karte: &copy; <a href="https://opentopomap.org">OpenTopoMap</a> (CC-BY-SA), Daten &copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>-Mitwirkende, SRTM' });
+  topo.addTo(MAP);
+  L.control.layers({ "Topo (Höhenlinien)": topo, "OpenStreetMap": osm }, null, { position: "topright" }).addTo(MAP);
+  L.control.scale({ imperial: false }).addTo(MAP);
+  // Mausrad erst nach Klick in die Karte, sonst bleibt man beim Scrollen der Seite hängen
+  MAP.on("click focus", () => MAP.scrollWheelZoom.enable());
+  MAP.getContainer().addEventListener("mouseleave", () => MAP.scrollWheelZoom.disable());
+  MAPLAYER = L.layerGroup().addTo(MAP);
+}
+function renderMap(R) {
+  const box = $("map"), hint = $("mapHint"), c = S.course;
+  if (!window.L) { box.hidden = true; $("mapSub").textContent = ""; hint.textContent = "Die Kartenbibliothek konnte nicht geladen werden (offline oder blockiert). Rechner und Höhenprofil funktionieren trotzdem."; return; }
+  if (!c.ll || c.ll.length < 2) {
+    box.hidden = true; $("mapSub").textContent = "";
+    hint.textContent = c.src === "gpx" || c.src === "komoot"
+      ? "Diese Strecke wurde vor dem Karten-Update gespeichert und hat noch keine Koordinaten. Lade die GPX oder die Komoot-Tour einmal neu, dann erscheint sie hier."
+      : "Die Karte braucht eine Strecke mit Koordinaten: GPX hochladen oder Komoot-Tour laden. Beispiel und manuelle Abschnitte haben keine.";
+    return;
+  }
+  box.hidden = false;
+  if (!MAP) initMap();
+  MAP.invalidateSize();
+  MAPLAYER.clearLayers(); HOVER = null;
+  const startMin = toMin($("start").value), D = R.st.dist / 1000;
+  L.polyline(c.ll, { color: "#ffffff", weight: 7, opacity: 0.9, interactive: false }).addTo(MAPLAYER);
+  const line = L.polyline(c.ll, { color: "#c4361f", weight: 4, opacity: 0.95 }).addTo(MAPLAYER);
+  // km-Marken wie im Höhenprofil
+  const kStep = D > 60 ? 10 : D > 25 ? 5 : D > 10 ? 2 : 1;
+  for (let k = kStep; k < D - kStep / 3; k += kStep)
+    L.marker(posAt(k), { icon: L.divIcon({ className: "mk-km", html: `<span>${k}</span>`, iconSize: [0, 0] }), interactive: false, keyboard: false }).addTo(MAPLAYER);
+  const se = (p, txt, bg, title) => L.marker(p, { icon: L.divIcon({ className: "mk-se", html: `<span style="background:${bg}">${txt}</span>`, iconSize: [0, 0] }), title, zIndexOffset: 500 }).addTo(MAPLAYER);
+  se(c.ll[0], "S", "#2e7d4f", "Start").bindPopup(`<b>Start · ${fmtClock(startMin)} Uhr</b><br>${Math.round(R.segT[0].z0)} m${R.useFlask ? `<br>${$("flasks").value} × ${$("flaskL").value} l Flask, je ${$("drinkServ").value} Portionen Drink` : ""}`);
+  se(c.ll[c.ll.length - 1], "Z", "#1c2621", "Ziel").bindPopup(`<b>Ziel · ca. ${fmtClock(startMin + R.totalS / 60)} Uhr</b><br>Laufzeit ${fmtT(R.totalS)} h · ${nf(D, 1)} km`);
+  const colors = { gel: "#c98a14", bar: "#8a5a2b", chew: "#d26a8f", can: "#2f72a8" };
+  R.events.forEach(e => {
+    const p = posAt(e.km), when = `${fmtClock(startMin + e.t / 60)} Uhr · nach ${fmtT(e.t)} h`, where = `km ${nf(e.km, 1)} · ${Math.round(e.z)} m`;
+    if (e.type === "vp") {
+      L.marker(p, { icon: L.divIcon({ className: "mk-vp", html: `<span>${esc(e.name)}</span>`, iconSize: [0, 0] }), title: e.name, zIndexOffset: 400 }).addTo(MAPLAYER)
+        .bindPopup(`<b>${esc(e.name)}</b><br>${when}<br>${where}<br>${R.useFlask ? "Flasks auffüllen, Gels für den nächsten Abschnitt nehmen" : "auffüllen"}`);
+      return;
+    }
+    if (!e.items.length && !e.sip) return;
+    const col = e.items.length ? colors[kindOf(e.items[0])] : "#2f72a8";
+    L.circleMarker(p, { radius: 7, color: "#ffffff", weight: 2, fillColor: col, fillOpacity: 1 }).addTo(MAPLAYER)
+      .bindPopup(`<b>${when}</b><br>${where}${e.walk ? " · Gehpassage" : ""}<div style="margin-top:6px">${chips(e)}</div>`);
+  });
+  const key = `${c.name}|${c.ll.length}|${c.ll[0]}|${c.ll[c.ll.length - 1]}`;
+  if (key !== MAPKEY) { MAP.fitBounds(line.getBounds(), { padding: [24, 24] }); MAPKEY = key; }
+  $("mapSub").textContent = `${R.events.filter(e => e.type !== "vp" && (e.items.length || e.sip)).length} Verpflegungsstellen · ${R.events.filter(e => e.type === "vp").length} VPs`;
+  hint.textContent = "Klick auf einen Punkt zeigt Uhrzeit und was du dort nimmst. Zum Zoomen mit dem Mausrad erst in die Karte klicken. Fährst du übers Höhenprofil, läuft ein Punkt auf der Karte mit.";
+}
+function profileHover(ev) {
+  if (!MAP || !S.course || !S.course.ll || !LAST) return;
+  const svg = $("prof"), pt = svg.createSVGPoint(), src = ev.touches ? ev.touches[0] : ev;
+  pt.x = src.clientX; pt.y = src.clientY;
+  const sx = pt.matrixTransform(svg.getScreenCTM().inverse()).x;
+  const D = LAST.st.dist / 1000, km = Math.max(0, Math.min(D, (sx - 44) / (900 - 44 - 10) * D));
+  const p = posAt(km);
+  if (!HOVER) HOVER = L.circleMarker(p, { radius: 6, color: "#1c2621", weight: 2, fillColor: "#ffffff", fillOpacity: 1, interactive: false })
+    .bindTooltip("", { permanent: true, direction: "top", offset: [0, -6] }).addTo(MAPLAYER);
+  else HOVER.setLatLng(p);
+  HOVER.setTooltipContent(`km ${nf(km, 1)}`);
+}
+$("prof").addEventListener("mousemove", profileHover);
+$("prof").addEventListener("touchmove", profileHover, { passive: true });
+$("prof").addEventListener("mouseleave", () => { if (HOVER) { MAPLAYER.removeLayer(HOVER); HOVER = null; } });
+
 function renderMsgs(R, A, tgt, racePlan) {
   const out = [];
   if (tgt && R.totalS < racePlan.totalS * 0.97) out.push(`<div class="warnbox">Die Zielzeit ${fmtT(tgt)} ist schneller als deine Modell-Rennzeit (${fmtT(racePlan.totalS)}). Dafür bräuchtest du rund ${Math.round(R.hr)} bpm über die ganze Dauer. Das liegt über dem, was du in deinen Rennen gehalten hast.</div>`);
